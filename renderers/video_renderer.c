@@ -1496,9 +1496,8 @@ void video_renderer_set_hud_text(const char *text, bool right, bool bottom,
 void video_renderer_stop() {
     if (renderer) {
         logger_log(logger, LOGGER_DEBUG,"video_renderer_stop");
-        if (renderer->appsrc) {
-            gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
-        }
+        /* Do not wait for an EOS that may be stuck behind a backpressured
+         * d3d11/d3d12 sink. Shutting the pipeline down directly flushes it. */
         gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
         //gst_element_set_state (renderer->playbin, GST_STATE_NULL);
      }
@@ -1540,9 +1539,9 @@ static void video_renderer_destroy_instance(video_renderer_t *renderer) {
         gst_element_get_state(renderer->pipeline, &state, NULL, 100 * GST_MSECOND);
         logger_log(logger, LOGGER_DEBUG,"pipeline state is %s", gst_element_state_get_name(state));
         if (state != GST_STATE_NULL) {
-            if (!hls_video) {
-                gst_app_src_end_of_stream (GST_APP_SRC(renderer->appsrc));
-            }
+            /* A minimized or occluded D3D sink can stop consuming frames;
+             * end_of_stream() then waits behind the full queue. Tear the
+             * pipeline down directly instead of waiting for EOS. */
             ret = gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
             logger_log(logger, LOGGER_DEBUG,"pipeline_state_change_return: %s",
                        gst_element_state_change_return_get_name(ret));

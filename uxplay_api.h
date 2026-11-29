@@ -10,6 +10,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -155,6 +156,13 @@ int get_uxplay_audio_last_gap_ms(uint64_t *gap_ms);
  * @return 目前固定回傳 0。
  */
 int get_uxplay_audio_output_stats(double *peak, uint64_t *age_ms, uint64_t *pushed);
+int get_uxplay_audio_output_device(char *buffer, size_t size);
+int get_uxplay_audio_sink_buffer_count(uint64_t *count);
+/**
+ * @brief 重啟音訊 renderer 的 GStreamer pipeline（不中斷 AirPlay 連線）。
+ * @return 0 成功；-1 表示目前沒有可重啟的音訊 pipeline。
+ */
+int restart_uxplay_audio(void);
 /**
  * @brief 讀取距最後音訊 payload 出列的時間。
  * @param[out] age_ms 毫秒數；UINT64_MAX 表示尚無出列資料，可為 NULL。

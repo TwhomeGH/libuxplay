@@ -21,6 +21,9 @@
  */
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include "audio_renderer.h"
@@ -28,7 +31,39 @@
 
 #define NFORMATS 2     /* set to 4 to enable AAC_LD and PCM:  allowed, but  never seen in real-world use */
 
-static GstClockTime gst_audio_pipeline_base_time = GST_CLOCK_TIME_NONE;
+static GstClockTime audio_pts_origin = GST_CLOCK_TIME_NONE;
+static GstClockTime audio_last_out_pts = GST_CLOCK_TIME_NONE;
+static char audio_output_device[512] = "default";
+
+typedef enum {
+    AUDIO_CMD_START,
+    AUDIO_CMD_STOP,
+    AUDIO_CMD_FLUSH,
+    AUDIO_CMD_PUSH,
+    AUDIO_CMD_QUIT,
+} audio_command_type;
+
+typedef struct {
+    audio_command_type type;
+    unsigned char ct;
+    unsigned char *data;
+    unsigned int data_len;
+    unsigned short seqnum;
+    uint64_t ntp_time;
+} audio_command_t;
+
+static GAsyncQueue *audio_command_queue = NULL;
+static GThread *audio_command_thread = NULL;
+
+static void audio_start_now(unsigned char ct);
+static void audio_stop_now(void);
+static void audio_flush_now(void);
+static void audio_push_now(unsigned char *data, int *data_len,
+                           unsigned short *seqnum, uint64_t *ntp_time);
+static gpointer audio_command_worker(gpointer unused);
+static GstPadProbeReturn audio_sink_probe_cb(GstPad *, GstPadProbeInfo *,
+                                             gpointer);
+#define AUDIO_PTS_GAP_NS 250000000ULL
 static logger_t *logger = NULL;
 const char * format[NFORMATS];
 
@@ -44,11 +79,46 @@ static gboolean audio_pacing_arrival = TRUE;
 static double audio_output_peak = -1.0;
 static uint64_t audio_output_last_ns = 0;
 static uint64_t audio_pushed_frames = 0;
+static gint audio_sink_buffers = 0;
+static FILE *audio_pcm_dump = NULL;
+static guint64 audio_pcm_dump_bytes = 0;
+static gboolean audio_sink_caps_logged = FALSE;
+
+static void audio_force_base_time(GstElement *pipeline) {
+    if (!pipeline) {
+        return;
+    }
+    /* appsrc PTS starts at zero for every connection.  Anchor the pipeline
+     * base time to the clock at the moment the audio stream starts so a
+     * synced sink treats PTS 0 as "play now" instead of a timestamp from the
+     * distant past.  The original base time can be stale when the engine has
+     * been running for hours. */
+    GstClock *clock = gst_element_get_clock(pipeline);
+    const GstClockTime now = clock ? gst_clock_get_time(clock) : GST_CLOCK_TIME_NONE;
+    if (clock) {
+        gst_object_unref(clock);
+    }
+    gst_element_set_base_time(pipeline, now);
+    const GstClockTime base = gst_element_get_base_time(pipeline);
+    logger_log(logger, LOGGER_INFO,
+               "audio pipeline base time=%" GST_TIME_FORMAT
+               " (clock now=%" GST_TIME_FORMAT ")",
+               GST_TIME_ARGS(base), GST_TIME_ARGS(now));
+}
 
 static void audio_reset_output_stats(void) {
     audio_output_peak = -1.0;
     audio_output_last_ns = 0;
     audio_pushed_frames = 0;
+    g_atomic_int_set(&audio_sink_buffers, 0);
+    if (audio_pcm_dump) {
+        fclose(audio_pcm_dump);
+        audio_pcm_dump = NULL;
+    }
+    audio_pcm_dump_bytes = 0;
+    audio_sink_caps_logged = FALSE;
+    audio_pts_origin = GST_CLOCK_TIME_NONE;
+    audio_last_out_pts = GST_CLOCK_TIME_NONE;
 }
 static gboolean audio_rtp = FALSE;
 
@@ -138,9 +208,6 @@ bool gstreamer_init(){
 void audio_renderer_init(logger_t *render_logger, const char* audiosink, const bool* audio_sync, const bool* video_sync, const char *artp_pipeline) {
     GError *error = NULL;
     GstCaps *caps = NULL;
-    GstClock *clock = gst_system_clock_obtain();
-    g_object_set(clock, "clock-type", GST_CLOCK_TYPE_REALTIME, NULL);
-
     audio_rtp = (bool) strlen(artp_pipeline);
     if (audio_rtp) {
         g_print("*** Audio RTP mode enabled: sending to %s\n", artp_pipeline);
@@ -177,6 +244,12 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
         }
         g_string_append (launch, "audioconvert ! ");
         g_string_append (launch, "audioresample ! ");    /* wasapisink must resample from 44.1 kHz to 48 kHz */
+        /* A small jitter buffer before the sink absorbs RTP/network
+         * irregularity.  Without it an arrival-paced sink underruns on the
+         * first packet gap and produces the tearing users hear. */
+        g_string_append (launch,
+                         "queue name=audio_jitter min-threshold-time=200000000 "
+                         "max-size-time=1000000000 max-size-buffers=0 ! ");
         g_string_append (launch, "volume name=volume ! ");
 
         if (!audio_rtp) {
@@ -228,9 +301,32 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
             if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink_elem), "sync")) {
                 g_object_set(sink_elem, "sync", !audio_pacing_arrival, NULL);
             }
+            /* Use the multimedia role instead of the wasapisink default
+             * "console" role so Windows does not route this stream to a
+             * different default endpoint than a normal media application. */
+            if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink_elem), "role")) {
+                g_object_set(sink_elem, "role", 1 /* multimedia */, NULL);
+            }
+            if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink_elem), "device")) {
+                gchar *device = NULL;
+                g_object_get(sink_elem, "device", &device, NULL);
+                g_strlcpy(audio_output_device,
+                          device && *device ? device : "default",
+                          sizeof(audio_output_device));
+                g_free(device);
+            }
+            GstPad *sink_pad = gst_element_get_static_pad(sink_elem, "sink");
+            if (sink_pad) {
+                gst_pad_add_probe(sink_pad, GST_PAD_PROBE_TYPE_BUFFER,
+                                  audio_sink_probe_cb, NULL, NULL);
+                gst_object_unref(sink_pad);
+            }
             gst_object_unref(sink_elem);
         }
-        gst_pipeline_use_clock(GST_PIPELINE_CAST(renderer_type[i]->pipeline), clock);
+        /* Do not force the system clock here.  wasapisink/wasapi2sink provide
+         * their own audio clock; replacing it with the system clock makes a
+         * synced sink reject every appsrc buffer. */
+        /* gst_pipeline_use_clock(GST_PIPELINE_CAST(renderer_type[i]->pipeline), clock); */
         renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
         renderer_type[i]->appsrc = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "audio_source");
         renderer_type[i]->volume = gst_bin_get_by_name (GST_BIN (renderer_type[i]->pipeline), "volume");
@@ -262,16 +358,34 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
         logger_log(logger, LOGGER_DEBUG, "GStreamer audio pipeline %d: \"%s\"", i+1, launch->str);
         g_string_free(launch, TRUE);
         g_object_set(renderer_type[i]->appsrc, "caps", caps, "stream-type", 0, "is-live", TRUE, "format", GST_FORMAT_TIME, NULL);
+        g_object_set(renderer_type[i]->appsrc, "max-bytes", 200000, "block", FALSE, NULL);
         gst_caps_unref(caps);
-        g_object_unref(clock);
+    }
+
+    if (!audio_command_queue) {
+        audio_command_queue = g_async_queue_new();
+        audio_command_thread = g_thread_new("audio-renderer",
+                                             audio_command_worker, NULL);
     }
 }
 
-void audio_renderer_stop() {
+static void audio_stop_now() {
     audio_reset_output_stats();
     if (renderer) {
         gst_app_src_end_of_stream(GST_APP_SRC(renderer->appsrc));
         gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
+        renderer = NULL;
+    }
+}
+
+void audio_renderer_stop() {
+    /* Stop synchronously: a queued STOP behind a blocked appsrc push can keep
+     * the engine thread waiting forever. Setting the pipeline to NULL first
+     * unblocks any pending push; the worker then sees renderer == NULL. */
+    audio_reset_output_stats();
+    if (renderer) {
+        gst_app_src_end_of_stream(GST_APP_SRC(renderer->appsrc));
+        gst_element_set_state(renderer->pipeline, GST_STATE_NULL);
         renderer = NULL;
     }
 }
@@ -312,53 +426,128 @@ static void get_renderer_type(unsigned char *ct, int *id) {
     }
 }
 
-void  audio_renderer_start(unsigned char *ct) {
+static void audio_start_now(unsigned char ct) {
     int id = -1;
     audio_reset_output_stats();
-    get_renderer_type(ct, &id);
+    get_renderer_type(&ct, &id);
     if (id >= 0 && renderer) {
-        if(*ct != renderer->ct) {
+        if(ct != renderer->ct) {
             gst_app_src_end_of_stream(GST_APP_SRC(renderer->appsrc));
             gst_element_set_state (renderer->pipeline, GST_STATE_NULL);
             logger_log(logger, LOGGER_INFO, "changed audio connection, format %s", format[id]);
             renderer = renderer_type[id];
             gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
-            gst_audio_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
         }
     } else if (id >= 0) {
         logger_log(logger, LOGGER_INFO, "start audio connection, format %s", format[id]);
         renderer = renderer_type[id];
         gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
-        gst_audio_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
     } else {
-        logger_log(logger, LOGGER_ERR, "unknown audio compression type ct = %d", *ct);
+        logger_log(logger, LOGGER_ERR, "unknown audio compression type ct = %d", ct);
+        return;
     }
+
+    GstState state = GST_STATE_VOID_PENDING;
+    GstState pending = GST_STATE_VOID_PENDING;
+    const GstStateChangeReturn state_ret =
+        gst_element_get_state(renderer->pipeline, &state, &pending,
+                              100 * GST_MSECOND);
+    audio_force_base_time(renderer->pipeline);
+    double sink_volume = -1.0;
+    gboolean sink_mute = FALSE;
+    GstElement *sink = gst_bin_get_by_name(
+        GST_BIN(renderer->pipeline), "audio_sink");
+    if (sink) {
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "volume")) {
+            g_object_get(sink, "volume", &sink_volume, NULL);
+        }
+        if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink), "mute")) {
+            g_object_get(sink, "mute", &sink_mute, NULL);
+        }
+        gst_object_unref(sink);
+    }
+    logger_log(logger, LOGGER_INFO,
+               "audio start state=%s pending=%s ret=%s device=%s volume=%.2f mute=%d",
+               gst_element_state_get_name(state),
+               gst_element_state_get_name(pending),
+               gst_element_state_change_return_get_name(state_ret),
+               audio_output_device, sink_volume, sink_mute ? 1 : 0);
+}
+
+void audio_renderer_start(unsigned char *ct) {
+    if (!audio_command_queue || !ct) {
+        if (ct) audio_start_now(*ct);
+        return;
+    }
+    audio_command_t *command = g_new0(audio_command_t, 1);
+    command->type = AUDIO_CMD_START;
+    command->ct = *ct;
+    g_async_queue_push(audio_command_queue, command);
 }
 
 void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time) {
+    if (!audio_command_queue || !render_audio || !data || !data_len
+        || *data_len <= 0) {
+        return;
+    }
+    audio_command_t *command = g_new0(audio_command_t, 1);
+    command->type = AUDIO_CMD_PUSH;
+    command->data_len = (unsigned int)*data_len;
+    command->data = g_malloc(command->data_len);
+    memcpy(command->data, data, command->data_len);
+    command->seqnum = seqnum ? *seqnum : 0;
+    command->ntp_time = ntp_time ? *ntp_time : 0;
+    /* Bound the queue: if the audio worker is stalled, dropping new packets is
+     * safer than letting the RTP thread allocate without limit. */
+    if (g_async_queue_length(audio_command_queue) > 1000) {
+        g_free(command->data);
+        g_free(command);
+        return;
+    }
+    g_async_queue_push(audio_command_queue, command);
+}
+
+static void audio_push_now(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time) {
     GstBuffer *buffer = NULL;
 
     if (!render_audio) return;    /* do nothing unless render_audio == TRUE */
 
-    GstClockTime pts = (GstClockTime) *ntp_time ;    /* now in nsecs */
+    const GstClockTime raw_pts = (GstClockTime) *ntp_time;
+    GstClockTime pts = raw_pts;
+    const guint samples_per_packet =
+        (renderer->ct == 2) ? 352U : 480U;
+    const GstClockTime packet_duration = gst_util_uint64_scale_int(
+        GST_SECOND, samples_per_packet, 44100);
     static unsigned int audio_pts_logs = 0;
     if (audio_pts_logs < 10) {
         logger_log(logger, LOGGER_INFO,
                    "audio buffer seq=%u pts=%" GST_TIME_FORMAT
-                   " base=%" GST_TIME_FORMAT " sync=%d",
-                   seqnum ? (unsigned int)*seqnum : 0, GST_TIME_ARGS(pts),
-                   GST_TIME_ARGS(gst_audio_pipeline_base_time), sync ? 1 : 0);
+                   " origin=%" GST_TIME_FORMAT " sync=%d",
+                   seqnum ? (unsigned int)*seqnum : 0, GST_TIME_ARGS(raw_pts),
+                   GST_TIME_ARGS(audio_pts_origin), sync ? 1 : 0);
         ++audio_pts_logs;
     }
-    //GstClockTimeDiff latency = GST_CLOCK_DIFF(gst_element_get_current_clock_time (renderer->appsrc), pts);
     if (sync) {
-        if (pts >= gst_audio_pipeline_base_time) {
-            pts -= gst_audio_pipeline_base_time;
-        } else {
-            logger_log(logger, LOGGER_ERR, "*** invalid ntp_time < gst_audio_pipeline_base_time\n%8.6f ntp_time\n%8.6f base_time",
-                       ((double) *ntp_time) / SECOND_IN_NSECS, ((double) gst_audio_pipeline_base_time) / SECOND_IN_NSECS);
-            return;
+        /* Never drop a valid audio packet because the sender's NTP baseline
+         * moved backwards. Build a local monotonic timeline from the first
+         * packet and re-anchor only when the sender timeline jumps. */
+        if (!GST_CLOCK_TIME_IS_VALID(audio_pts_origin)
+            || raw_pts < audio_pts_origin) {
+            audio_pts_origin = raw_pts;
+            audio_last_out_pts = 0;
         }
+        GstClockTime out_pts = raw_pts - audio_pts_origin;
+        if (GST_CLOCK_TIME_IS_VALID(audio_last_out_pts)
+            && out_pts > audio_last_out_pts + packet_duration
+                              + AUDIO_PTS_GAP_NS) {
+            logger_log(logger, LOGGER_WARNING,
+                       "audio PTS discontinuity: re-anchoring sender gap %.3f s",
+                       (double)(out_pts - audio_last_out_pts) / SECOND_IN_NSECS);
+            audio_pts_origin = raw_pts - (audio_last_out_pts + packet_duration);
+            out_pts = audio_last_out_pts + packet_duration;
+        }
+        audio_last_out_pts = out_pts;
+        pts = out_pts;
     }
     if (data_len == 0 || renderer == NULL) return;
 
@@ -374,13 +563,7 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
     //g_print("audio latency %8.6f\n", (double) latency / SECOND_IN_NSECS);
     if (sync) {
         GST_BUFFER_PTS(buffer) = pts;
-        /* AAC-ELD/L-C carry 480 samples per packet; ALAC carries 352.
-         * Without a duration autosink's clock sync can hold or discard
-         * buffers even though PTS is valid. */
-        const guint samples_per_packet =
-            (renderer->ct == 2) ? 352U : 480U;
-        GST_BUFFER_DURATION(buffer) = gst_util_uint64_scale_int(
-            GST_SECOND, samples_per_packet, 44100);
+        GST_BUFFER_DURATION(buffer) = packet_duration;
     }
     gst_buffer_fill(buffer, 0, data, *data_len);
     bool valid = false;
@@ -426,32 +609,174 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
     }
 }
 
+static gpointer audio_command_worker(gpointer /*unused*/) {
+    for (;;) {
+        audio_command_t *command = g_async_queue_pop(audio_command_queue);
+        if (!command) continue;
+        if (command->type == AUDIO_CMD_QUIT) {
+            g_free(command->data);
+            g_free(command);
+            break;
+        }
+        switch (command->type) {
+        case AUDIO_CMD_START:
+            audio_start_now(command->ct);
+            break;
+        case AUDIO_CMD_STOP:
+            audio_stop_now();
+            break;
+        case AUDIO_CMD_FLUSH:
+            audio_flush_now();
+            break;
+        case AUDIO_CMD_PUSH: {
+            int data_len = (int)command->data_len;
+            unsigned short seqnum = command->seqnum;
+            uint64_t ntp_time = command->ntp_time;
+            audio_push_now(command->data, &data_len, &seqnum, &ntp_time);
+            break;
+        }
+        default:
+            break;
+        }
+        g_free(command->data);
+        g_free(command);
+    }
+    return NULL;
+}
+
 void audio_renderer_set_volume(double volume) {
     volume = (volume > 10.0) ? 10.0 : volume;
     volume = (volume < 0.0) ? 0.0 : volume;
     g_object_set(renderer->volume, "volume", volume, NULL);
 }
 
-void audio_renderer_flush() {
+static void audio_flush_now() {
     if (!renderer || !renderer->pipeline || !renderer->appsrc) {
         return;
     }
     /* Preserve session totals and last output evidence across a flush. */
+    audio_pts_origin = GST_CLOCK_TIME_NONE;
+    audio_last_out_pts = GST_CLOCK_TIME_NONE;
     logger_log(logger, LOGGER_WARNING,
                "audio renderer flush: restarting audio pipeline after gap");
     gst_element_set_state(renderer->pipeline, GST_STATE_READY);
     gst_element_set_state(renderer->pipeline, GST_STATE_PLAYING);
-    gst_audio_pipeline_base_time =
-        gst_element_get_base_time(renderer->appsrc);
     GstState state = GST_STATE_VOID_PENDING;
     GstState pending = GST_STATE_VOID_PENDING;
     const GstStateChangeReturn state_ret =
         gst_element_get_state(renderer->pipeline, &state, &pending, 0);
+    audio_force_base_time(renderer->pipeline);
     logger_log(logger, LOGGER_WARNING,
                "audio pipeline state after restart: %s pending=%s ret=%s",
                gst_element_state_get_name(state),
                gst_element_state_get_name(pending),
                gst_element_state_change_return_get_name(state_ret));
+}
+
+void audio_renderer_flush() {
+    if (!audio_command_queue) {
+        audio_flush_now();
+        return;
+    }
+    audio_command_t *command = g_new0(audio_command_t, 1);
+    command->type = AUDIO_CMD_FLUSH;
+    g_async_queue_push(audio_command_queue, command);
+}
+
+int audio_renderer_restart(void) {
+    if (!renderer || !renderer->pipeline) {
+        return -1;
+    }
+
+    /* A queued FLUSH cannot run while the worker is blocked inside
+     * gst_app_src_push_buffer().  Dropping the pipeline to NULL releases that
+     * push synchronously, then the worker can process the new START command. */
+    const unsigned char ct = renderer->ct;
+    logger_log(logger, LOGGER_WARNING,
+               "audio sink stall: restarting audio pipeline (ct=%u)",
+               (unsigned int)ct);
+    gst_element_set_state(renderer->pipeline, GST_STATE_NULL);
+    renderer = NULL;
+    audio_renderer_start(&ct);
+    return 0;
+}
+
+uint64_t audio_renderer_get_sink_buffer_count(void) {
+    return (uint64_t)g_atomic_int_get(&audio_sink_buffers);
+}
+
+const char *audio_renderer_get_output_device(void) {
+    return audio_output_device;
+}
+
+static double audio_level_peak_from_serialized(const GValue *value) {
+    if (!value) {
+        return -G_MAXDOUBLE;
+    }
+    gchar *text = gst_value_serialize(value);
+    if (!text) {
+        return -G_MAXDOUBLE;
+    }
+    double max_peak = -G_MAXDOUBLE;
+    const char *cursor = text;
+    while (*cursor) {
+        if (*cursor == '-' || g_ascii_isdigit(*cursor)) {
+            char *end = NULL;
+            const double parsed = g_ascii_strtod(cursor, &end);
+            if (end && end > cursor) {
+                max_peak = MAX(max_peak, parsed);
+                cursor = end;
+                continue;
+            }
+        }
+        ++cursor;
+    }
+    g_free(text);
+    return max_peak;
+}
+
+static GstPadProbeReturn audio_sink_probe_cb(GstPad *pad, GstPadProbeInfo *info,
+                                             gpointer) {
+    if (!info || !(GST_PAD_PROBE_INFO_TYPE(info) & GST_PAD_PROBE_TYPE_BUFFER)) {
+        return GST_PAD_PROBE_OK;
+    }
+    GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    if (!buffer) {
+        return GST_PAD_PROBE_OK;
+    }
+    if (!audio_sink_caps_logged) {
+        GstCaps *caps = gst_pad_get_current_caps(pad);
+        if (caps) {
+            gchar *text = gst_caps_to_string(caps);
+            logger_log(logger, LOGGER_INFO, "audio sink caps: %s", text);
+            g_free(text);
+            gst_caps_unref(caps);
+        }
+        audio_sink_caps_logged = TRUE;
+    }
+    const char *dump_path = g_getenv("UXPLAY_AUDIO_PCM_DUMP");
+    if (dump_path && *dump_path && audio_pcm_dump_bytes < 64ULL * 1024 * 1024) {
+        if (!audio_pcm_dump) {
+            audio_pcm_dump = fopen(dump_path, "wb");
+            if (audio_pcm_dump) {
+                logger_log(logger, LOGGER_INFO,
+                           "audio PCM dump started: %s", dump_path);
+            } else {
+                logger_log(logger, LOGGER_ERR,
+                           "audio PCM dump could not open %s", dump_path);
+            }
+        }
+        if (audio_pcm_dump) {
+            GstMapInfo map;
+            if (gst_buffer_map(buffer, &map, GST_MAP_READ)) {
+                fwrite(map.data, 1, map.size, audio_pcm_dump);
+                audio_pcm_dump_bytes += map.size;
+                gst_buffer_unmap(buffer, &map);
+            }
+        }
+    }
+    g_atomic_int_inc(&audio_sink_buffers);
+    return GST_PAD_PROBE_OK;
 }
 
 void audio_renderer_get_output_stats(double *peak, uint64_t *age_ms, uint64_t *pushed) {
@@ -475,6 +800,17 @@ void audio_renderer_get_output_stats(double *peak, uint64_t *age_ms, uint64_t *p
 
 void audio_renderer_destroy() {
     audio_renderer_stop();
+    if (audio_command_queue) {
+        audio_command_t *quit = g_new0(audio_command_t, 1);
+        quit->type = AUDIO_CMD_QUIT;
+        g_async_queue_push(audio_command_queue, quit);
+        if (audio_command_thread) {
+            g_thread_join(audio_command_thread);
+            audio_command_thread = NULL;
+        }
+        g_async_queue_unref(audio_command_queue);
+        audio_command_queue = NULL;
+    }
     for (int i = 0; i < NFORMATS ; i++ ) {
         gst_object_unref (renderer_type[i]->bus);
         renderer_type[i]->bus = NULL;
@@ -529,6 +865,8 @@ static gboolean gstreamer_audio_pipeline_bus_callback(GstBus *bus, GstMessage *m
                         const GValue *value = gst_value_array_get_value(peak, i);
                         if (value != NULL && G_VALUE_HOLDS_DOUBLE(value)) {
                             max_peak = MAX(max_peak, g_value_get_double(value));
+                        } else if (value != NULL && G_VALUE_HOLDS_FLOAT(value)) {
+                            max_peak = MAX(max_peak, (double)g_value_get_float(value));
                         }
                     }
                 } else if (peak != NULL && GST_VALUE_HOLDS_LIST(peak)) {
@@ -537,13 +875,35 @@ static gboolean gstreamer_audio_pipeline_bus_callback(GstBus *bus, GstMessage *m
                         const GValue *value = gst_value_list_get_value(peak, i);
                         if (value != NULL && G_VALUE_HOLDS_DOUBLE(value)) {
                             max_peak = MAX(max_peak, g_value_get_double(value));
+                        } else if (value != NULL && G_VALUE_HOLDS_FLOAT(value)) {
+                            max_peak = MAX(max_peak, (double)g_value_get_float(value));
                         }
                     }
                 } else if (peak != NULL && G_VALUE_HOLDS_DOUBLE(peak)) {
                     max_peak = g_value_get_double(peak);
+                } else if (peak != NULL && G_VALUE_HOLDS_FLOAT(peak)) {
+                    max_peak = (double)g_value_get_float(peak);
                 }
                 if (max_peak > -G_MAXDOUBLE / 2.0) {
                     audio_output_peak = max_peak;
+                } else {
+                    /* Defensive fallback for GStreamer builds whose level
+                     * array inner values are not double/float. */
+                    const double serialized =
+                        audio_level_peak_from_serialized(peak);
+                    if (serialized > -G_MAXDOUBLE / 2.0) {
+                        audio_output_peak = serialized;
+                    }
+                }
+                {
+                    static gboolean logged_level_parse = FALSE;
+                    if (!logged_level_parse) {
+                        logger_log(logger, LOGGER_INFO,
+                                   "audio level parse: type=%s stored=%.3f",
+                                   peak ? G_VALUE_TYPE_NAME(peak) : "none",
+                                   audio_output_peak);
+                        logged_level_parse = TRUE;
+                    }
                 }
                 audio_output_last_ns =
                     (uint64_t)g_get_real_time() * 1000ULL;

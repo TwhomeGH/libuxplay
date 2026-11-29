@@ -2368,6 +2368,22 @@ extern "C" int get_uxplay_audio_output_stats(double *peak, uint64_t *age_ms, uin
     return 0;
 }
 
+extern "C" int get_uxplay_audio_output_device(char *buffer, size_t size) {
+    if (!buffer || size == 0) return -1;
+    const char *device = audio_renderer_get_output_device();
+    snprintf(buffer, size, "%s", device ? device : "default");
+    return 0;
+}
+
+extern "C" int get_uxplay_audio_sink_buffer_count(uint64_t *count) {
+    if (count) *count = audio_renderer_get_sink_buffer_count();
+    return 0;
+}
+
+extern "C" int restart_uxplay_audio(void) {
+    return audio_renderer_restart();
+}
+
 extern "C" int get_uxplay_audio_last_gap_ms(uint64_t *gap_ms) {
     raop_rtp_audio_stats_t stats = {0};
     raop_rtp_get_audio_stats(&stats);

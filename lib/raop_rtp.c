@@ -16,6 +16,7 @@
  */
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
@@ -45,6 +46,34 @@
  * case. These counters are intentionally process-wide so the GUI can query them
  * without reaching into raop_conn_s from uxplay.cpp. */
 static raop_rtp_audio_stats_t g_audio_stats = {0};
+
+/* Optional packet-level diagnostics.  A length-prefixed dump preserves the
+ * AAC-ELD frame boundaries, which a raw concatenated dump loses. */
+static FILE *g_audio_packet_dump = NULL;
+static uint64_t g_audio_packet_dump_bytes = 0;
+static uint64_t g_audio_packet_count = 0;
+static uint64_t g_audio_packet_bytes = 0;
+static uint64_t g_audio_packet_invalid_first = 0;
+static void audio_packet_dump_payload(const void *payload, unsigned int size) {
+    const char *path = getenv("UXPLAY_AUDIO_PACKET_DUMP");
+    if (!path || !*path || !payload || size == 0) {
+        return;
+    }
+    if (g_audio_packet_dump_bytes >= 32ULL * 1024 * 1024) {
+        return;
+    }
+    if (!g_audio_packet_dump) {
+        g_audio_packet_dump = fopen(path, "wb");
+        if (!g_audio_packet_dump) {
+            return;
+        }
+        g_audio_packet_dump_bytes = 0;
+    }
+    const uint32_t length = size;
+    fwrite(&length, sizeof(length), 1, g_audio_packet_dump);
+    fwrite(payload, 1, size, g_audio_packet_dump);
+    g_audio_packet_dump_bytes += sizeof(length) + size;
+}
 
 void
 raop_rtp_get_audio_stats(raop_rtp_audio_stats_t *stats)
@@ -671,6 +700,33 @@ raop_rtp_thread_udp(void *arg)
                 audio_data.ct = raop_rtp->ct;
                 audio_data.ntp_time_remote = rtp_time_to_client_ntp(raop_rtp, rtp_timestamp);
                 audio_data.ntp_time_local  = raop_ntp_convert_remote_time(raop_rtp->ntp, audio_data.ntp_time_remote);
+
+                const unsigned char *payload_bytes =
+                    (const unsigned char *)payload;
+                const unsigned char first_byte =
+                    payload_size > 0 ? payload_bytes[0] : 0;
+                ++g_audio_packet_count;
+                g_audio_packet_bytes += payload_size;
+                if (raop_rtp->ct == 8 && payload_size > 0) {
+                    switch (first_byte) {
+                    case 0x8c: case 0x8d: case 0x8e:
+                    case 0x80: case 0x81: case 0x82:
+                        break;
+                    default:
+                        ++g_audio_packet_invalid_first;
+                        break;
+                    }
+                }
+                audio_packet_dump_payload(payload, payload_size);
+                if (g_audio_packet_count % 100 == 0) {
+                    logger_log(raop_rtp->logger, LOGGER_INFO,
+                               "audio packet stats: packets=%llu bytes=%llu invalid_first=%llu first=0x%02x size=%u ct=%u seq=%u",
+                               (unsigned long long)g_audio_packet_count,
+                               (unsigned long long)g_audio_packet_bytes,
+                               (unsigned long long)g_audio_packet_invalid_first,
+                               (unsigned int)first_byte, payload_size,
+                               (unsigned int)raop_rtp->ct, seqnum);
+                }
                 const uint64_t delivery_now = raop_ntp_get_local_time();
                 if (delivery_now - last_delivery_log_ns >= SEC) {
                     logger_log(raop_rtp->logger, LOGGER_INFO,
